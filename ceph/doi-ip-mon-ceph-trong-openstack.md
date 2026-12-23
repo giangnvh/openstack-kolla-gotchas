@@ -1,4 +1,4 @@
-# Dời/đổi IP mon Ceph trong OpenStack ⇒ VM hard reboot hoặc soft reboot trỏ vào mon đã chết
+# Dời/đổi IP mon Ceph trong OpenStack ⇒ VM hard reboot/soft reboot trỏ vào mon đã chết, live migrate fail
 
 > **Môi trường:** OpenStack 2025.1 · Kolla-Ansible 21.x · Ubuntu 24.04 · Ceph Squid 19.2 (cephadm) · HCI · Pacemaker + Masakari · **Mức độ:** cao · **Gặp lần đầu:** 12/2026
 
@@ -17,21 +17,26 @@ Ví dụ dùng trong bài:
 - Hard reboot, start VM đang tắt, reboot host, resume: VM không mở được đĩa.
 - Soft reboot (`server reboot` không `--hard`, nút Soft Reboot trên Horizon): VM treo khoảng **5 phút**, rồi Nova log `Failed to soft reboot instance. Trying hard reboot` mới lên. Đo trên VM test: **5 phút 15 giây** (hết `client_mount_timeout` 300 s).
 
+- Live migrate VM có config drive trên RBD: fail sau khoảng **5 phút**. QEMU ở đích không mở được `vms/<instance-uuid>_disk.config` (`Connection timed out`). VM không có config drive thì migrate bình thường. Một VM migrate fail kiểu này còn bị kẹt ở nguồn: ngừng ghi đĩa, mạng về 0, vẫn đốt CPU, chỉ hard reboot mới cứu được.
+
 Reboot từ bên trong guest không dính, vì tiến trình QEMU được giữ nguyên.
 
 ## Nguyên nhân gốc
 
-IP mon được lưu ở **3 lớp độc lập**. Đổi một lớp không làm đổi hai lớp còn lại.
+IP mon được lưu ở **4 lớp độc lập**. Đổi một lớp không làm đổi các lớp còn lại.
 
 | Lớp | Nằm ở đâu | Ai đọc | Tự làm mới khi nào |
 |---|---|---|---|
 | (a) `ceph.conf` | `/etc/kolla/config/{nova,cinder,glance}/ceph.conf`, `/etc/ceph/` trên host | Container dịch vụ: VM mới, attach mới, migrate | Không, phải `reconfigure` |
 | (b) `connection_info` | `nova.block_device_mapping` và `cinder.volume_attachment` | Hard reboot, start, resume (Nova dựng XML từ đây) | Live/cold migrate, evacuate, unshelve, attach mới |
-| (c) XML lưu của libvirt | `virsh dumpxml --inactive` trên compute | **Soft reboot** | Hard reboot, start, migrate |
+| (c) XML lưu của libvirt | `virsh dumpxml --inactive` trên compute | **Soft reboot** | Hard reboot, start |
+| (d) XML đang chạy (config drive) | `virsh dumpxml` trên compute | **Live migrate** (gửi sang đích) | Chỉ hard reboot, stop/start. Live migrate **không** làm mới |
 
 Giải thích lớp (b): Nova lưu danh sách mon **lúc attach**. `_hard_reboot` dựng XML từ `block_device_info`, lấy `source_hosts = connection_info['data']['hosts']` (`nova/virt/libvirt/volume/net.py`). Trong lần này, 100 % bản ghi RBD (795 BDM) vẫn giữ 5 mon cũ.
 
 Giải thích lớp (c): soft reboot = shutdown + `guest.launch()` **chính bản XML lưu**. Sửa BDM xong, XML lưu vẫn giữ mon cũ (776/776 domain lúc kiểm).
+
+Giải thích lớp (d): live migrate lấy **XML đang chạy** ở nguồn, sửa một số phần rồi gửi sang đích (`get_updated_guest_xml` trong `nova/virt/libvirt/migration.py`). Ổ volume được viết lại theo BDM (`_update_volume_xml`), nên lớp (b) đúng là đủ cho volume. Nhưng config drive trên RBD là đĩa của image backend, **không hàm nào viết lại nó**: đích nhận nguyên danh sách mon lúc VM khởi động. Migrate xong, XML lưu ở đích cũng thành bản đó, nên migrate không tự chữa được. Trong lần này, **628/770 VM** đang chạy bị dính. Chỉ các VM khởi động sau khi dời mon là sạch.
 
 ## Cách kiểm tra
 
@@ -48,6 +53,11 @@ docker exec mariadb mysql -uroot -p"$PW" -N -e "
 # (c) XML lưu trên từng compute
 for u in $(docker exec nova_libvirt virsh list --all --uuid); do
   docker exec nova_libvirt virsh dumpxml --inactive "$u" | grep -q "name='10.0.0.21'" && echo "$u"
+done
+
+# (d) config drive trong XML ĐANG CHẠY (VM nào in ra là live migrate sẽ fail)
+for u in $(docker exec nova_libvirt virsh list --uuid); do
+  docker exec nova_libvirt virsh dumpxml "$u" | grep -A7 "_disk.config" | grep -q "name='10.0.0.21'" && echo "$u"
 done
 ```
 
@@ -243,24 +253,101 @@ SELECT uuid FROM nova.instances WHERE deleted=0 AND task_state IS NOT NULL;
 ```
 
 - Config-drive trên RBD (`vms/<instance-uuid>_disk.config`) cũng là `<source protocol='rbd'>`, được thay cùng.
-- XML **đang chạy** vẫn ghi mon cũ. Vô hại, và không sửa được nếu không khởi động lại.
+- XML **đang chạy** vẫn ghi mon cũ. Lúc đầu chúng tôi tưởng vô hại. **Sai**: nó làm live migrate fail, xem bước 5.
 - Rollback một domain: `docker exec -i nova_libvirt virsh define /dev/stdin < /root/backup-monhost-xml/<instance-uuid>.xml`
 
 Kết quả: 775 domain được `define`, 0 domain còn mon cũ trong XML lưu. Soft reboot VM test còn **17 giây**.
 
-### 5. Gỡ mon cũ cuối cùng
+### 5. Lớp (d): đổi nóng config drive trong XML đang chạy
 
-Chỉ làm khi các phép kiểm ở lớp (a), (b), (c) đều ra 0.
+Config drive của Nova là `device='cdrom'`. Đổi đĩa CD trên VM đang chạy được, bằng `virsh update-device --live`: lắp lại **chính image đó** nhưng nguồn trỏ mon mới. Không phải reboot. Ổ volume không cần đụng, vì Nova tự làm mới nó khi migrate.
+
+```python
+#!/usr/bin/env python3
+# fix-live-cdrom-monhosts.py (rút gọn) — chạy trên compute, mặc định DRY-RUN, thêm --apply để ghi
+import subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+NEW = ["10.0.0.26", "10.0.0.27", "10.0.0.28", "10.0.0.29", "10.0.0.30"]
+APPLY = "--apply" in sys.argv
+SKIP = set(open(sys.argv[2]).read().split()) if len(sys.argv) > 2 else set()   # uuid có task_state
+
+def virsh(*a, stdin=None):
+    return subprocess.run(["docker", "exec", "-i", "nova_libvirt", "virsh", *a],
+                          input=stdin, capture_output=True, text=True)
+
+def cdroms(xml):
+    return [d for d in ET.fromstring(xml).findall("./devices/disk[@device='cdrom']")
+            if (s := d.find("source[@protocol='rbd']")) is not None
+            and s.get("name", "").endswith("_disk.config")]
+
+def hosts(d):
+    return [h.get("name") for h in d.findall("source/host")]
+
+for u in virsh("list", "--uuid").stdout.split():
+    if u in SKIP:
+        continue
+    for d in cdroms(virsh("dumpxml", u).stdout):
+        if hosts(d) == NEW:
+            continue
+        if not APPLY:
+            print("se sua", u); continue
+        src = d.find("source")
+        src.attrib.pop("index", None)
+        for h in src.findall("host"):
+            src.remove(h)
+        for i, ip in enumerate(NEW):
+            src.insert(i, ET.Element("host", {"name": ip, "port": "6789"}))
+        new = ET.tostring(d, encoding="unicode")
+        r = virsh("update-device", u, "/dev/stdin", "--live", stdin=new)
+        for _ in range(6):            # guest khoá khay thường nhả TRỄ — chờ rồi lắp lại
+            if r.returncode == 0 or "open tray" not in r.stderr:
+                break
+            time.sleep(10)
+            r = virsh("update-device", u, "/dev/stdin", "--live", stdin=new)
+        print("da sua" if r.returncode == 0 else "LOI " + r.stderr.strip(), u)
+```
+
+Đã thử trước trên 3 VM test:
+
+| Guest | Kết quả |
+|---|---|
+| Debian 12 cloud | Đổi trong 1 s. Kernel cloud không có driver SATA nên guest không thấy CD-ROM |
+| Ubuntu 24.04, config drive chưa mount | Đọc lại hash y hệt, dmesg sạch |
+| Ubuntu 24.04, **đang mount** `/dev/sr0` | Vẫn đổi được, mount giữ nguyên. Xoá cache, đọc thẳng (`dd iflag=direct`) vẫn đúng |
+| Windows Server 2019 (ổ `D:`) | Đổi 2 lần liên tiếp, `MediaLoaded=True`, hash không đổi, System log không có lỗi đĩa |
+
+Sau khi đổi, live migrate cả 3 VM đều thành công, và XML ở đích có mon mới. Chúng tôi cũng tái hiện nguyên nhân bằng cách đổi CD sang danh sách mon đảo thứ tự rồi migrate: đích nhận đúng danh sách đảo đó, cả XML đang chạy lẫn XML lưu.
+
+Khi chạy thật trên khoảng 590 VM:
+
+- ⚠️ **Guest đang khoá khay có thể nhả trễ.** libvirt báo `timed out waiting to open tray`, vài giây sau guest mới mở khay. Kết quả là **khay mở, guest mất config drive** (gặp 4 VM). Khay đã mở và không khoá thì lắp lại được ngay. Vì vậy script phải tự chờ rồi lắp lại như trên. Kiểm tra sau khi chạy:
+
+```bash
+docker exec nova_libvirt virsh qemu-monitor-command <instance-name> --hmp 'info block' | grep -A3 disk.config
+#   Removable device: locked, tray closed   ← đúng
+#   Removable device: not locked, tray open ← guest đang không có config drive, chạy lại script
+```
+
+- Có guest không bao giờ nhả khay (gặp 1 VM, không có guest agent). VM vẫn chạy bình thường với nguồn cũ, chỉ có live migrate là fail. Cách duy nhất là hard reboot khi có cửa sổ.
+- Bỏ qua VM đang có `task_state`, giống bước 4. Chạy 2 lượt để bắt các VM bị bỏ qua.
+
+Kết quả: còn 2/770 VM sau 2 lượt. Hard reboot nốt 2 VM đó (1 VM kẹt sau lần migrate fail, 1 VM không nhả khay) ⇒ **0/770**.
+
+### 6. Gỡ mon cũ cuối cùng
+
+Chỉ làm khi các phép kiểm ở lớp (a), (b), (c), (d) đều ra 0.
 
 ```bash
 ceph orch apply mon --placement="compute06 compute07 compute08 compute09 compute10"
 ```
 
-Sau đó: start/stop một VM test, soft reboot nó, attach một volume.
+Sau đó: start/stop một VM test, soft reboot nó, attach một volume, live migrate một VM có config drive.
 
 ## Phòng tránh / bài học
 
-- Đổi mon là thay đổi **3 lớp**: `ceph.conf` · BDM + `volume_attachment` · XML lưu libvirt.
-- Test đủ cả **soft reboot**, hard reboot, stop/start. Chỉ test hard reboot sẽ bỏ sót lớp (c). Chúng tôi đã sót đúng như vậy, một ngày sau mới phát hiện.
+- Đổi mon là thay đổi **4 lớp**: `ceph.conf` · BDM + `volume_attachment` · XML lưu libvirt · XML đang chạy (config drive).
+- Test đủ cả **soft reboot**, hard reboot, stop/start, **live migrate VM có config drive**. Chúng tôi sót lớp (c) một ngày, rồi sót lớp (d) thêm một ngày nữa, lần nào cũng vì chỉ test các thao tác đã nghĩ tới.
+- Đừng ghi "vô hại" cho trạng thái còn sai nếu chưa đi hết các đường code đọc nó. "XML đang chạy còn mon cũ là vô hại" đúng với reboot, sai với migrate.
 - Gỡ label `_admin` có thể xoá keyring admin và đẩy HA tới sát ngưỡng fence.
 - Mỗi lần mon bầu lại có thể gây một nhịp timeout ở probe RBD của HA trên vài node. Đổi từng mon một.

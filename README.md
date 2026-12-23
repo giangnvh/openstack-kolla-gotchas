@@ -16,13 +16,13 @@ Phần lớn bài áp dụng được cho bản khác, nhưng hãy đối chiế
 
 ## Bài nổi bật
 
-- [Dời/đổi IP mon Ceph trong OpenStack: 3 lớp phải đổi](ceph/doi-ip-mon-ceph-trong-openstack.md) — ceph.conf, connection_info của Nova/Cinder và XML lưu của libvirt. Thiếu lớp nào là VM hard reboot hoặc soft reboot trỏ vào mon đã chết.
+- [Dời/đổi IP mon Ceph trong OpenStack: 4 lớp phải đổi](ceph/doi-ip-mon-ceph-trong-openstack.md) — ceph.conf, connection_info của Nova/Cinder, XML lưu và XML đang chạy (config drive) của libvirt. Thiếu lớp nào là VM hard reboot, soft reboot hoặc live migrate trỏ vào mon đã chết.
 
 ## Mục lục
 
 ### Ceph (cephadm, OSD, mon, hiệu năng)
 
-- [Dời/đổi IP mon Ceph trong OpenStack ⇒ VM hard reboot hoặc soft reboot trỏ vào mon đã chết](ceph/doi-ip-mon-ceph-trong-openstack.md)
+- [Dời/đổi IP mon Ceph trong OpenStack ⇒ VM hard reboot/soft reboot trỏ vào mon đã chết, live migrate fail](ceph/doi-ip-mon-ceph-trong-openstack.md)
 - [Bật write cache HDD khi OSD đang chạy ⇒ FLUSH bị device-mapper nuốt, mất điện là hỏng OSD](ceph/bat-write-cache-hdd-flush-bi-nuot.md)
 - [`bluestore_cache_kv_ratio` thấp hơn default ⇒ HDD rảnh mà OSD vẫn slow op hàng chục giây](ceph/bluestore-cache-kv-ratio-thap-gay-slow-op.md)
 - [Compression `aggressive` trên pool HDD ⇒ blob 8K, 90 % bị từ chối, metadata phình](ceph/compression-aggressive-tren-pool-hdd.md)
